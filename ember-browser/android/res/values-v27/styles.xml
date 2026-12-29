@@ -1,0 +1,14 @@
+<resources>
+    <style name="Theme.Ember" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/ash_bg</item>
+        <item name="android:statusBarColor">@color/ash_bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">@color/ash_bar</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">@color/ember</item>
+        <item name="android:colorControlHighlight">@color/line</item>
+        <item name="android:textColorPrimary">@color/ink</item>
+        <item name="android:textColorSecondary">@color/ink_muted</item>
+        <item name="android:textColorHint">@color/ink_muted</item>
+    </style>
+</resources>

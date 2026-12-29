@@ -1,0 +1,26 @@
+<resources>
+    <color name="ash_bg">#FFF0F1F3</color>
+    <color name="ash_bar">#FFFFFFFF</color>
+    <color name="ash_field">#FFE3E5E9</color>
+    <color name="ash_card">#FFFFFFFF</color>
+    <color name="ink">#FF17181B</color>
+    <color name="ink_muted">#FF595E66</color>
+    <color name="line">#FFD8DBE0</color>
+    <color name="ember">#FFBE340B</color>
+    <color name="ember_soft">#FFFCE6DE</color>
+    <color name="on_ember">#FFFFFFFF</color>
+    <color name="scrim">#80101114</color>
+    <color name="snack">#FF23262A</color>
+    <color name="snack_ink">#FFF4F5F6</color>
+    <color name="snack_action">#FFFFA27D</color>
+    <color name="coal_hot_core">#FFFFC37E</color>
+    <color name="coal_hot_edge">#FFF4602C</color>
+    <color name="coal_hot_ink">#FF2B0D03</color>
+    <color name="coal_warm_core">#FFA84625</color>
+    <color name="coal_warm_edge">#FF7E2E17</color>
+    <color name="coal_warm_ink">#FFFFEDE4</color>
+    <color name="coal_cold_core">#FFCBCFD5</color>
+    <color name="coal_cold_edge">#FFB4B9C1</color>
+    <color name="coal_cold_ink">#FF33373D</color>
+    <color name="coal_glow">#40F4602C</color>
+</resources>

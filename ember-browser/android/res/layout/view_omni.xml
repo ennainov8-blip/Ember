@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@color/ash_bg"
+    android:clickable="true">
+    <ListView
+        android:id="@+id/omniList"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:divider="@null"
+        android:stackFromBottom="true"
+        android:clipToPadding="false"
+        android:paddingTop="8dp"
+        android:paddingBottom="4dp"
+        android:scrollbars="none" />
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/ash_bar"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:padding="8dp"
+        android:elevation="6dp">
+        <ImageButton
+            android:id="@+id/omniBack"
+            style="@style/IconButton"
+            android:contentDescription="@string/close"
+            android:src="@drawable/ic_back" />
+        <EditText
+            android:id="@+id/omniInput"
+            style="@style/Field"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:hint="@string/address_hint"
+            android:inputType="textUri|textNoSuggestions"
+            android:imeOptions="actionGo|flagNoExtractUi"
+            android:selectAllOnFocus="true" />
+        <ImageButton
+            android:id="@+id/omniClear"
+            style="@style/IconButton"
+            android:contentDescription="@string/clear_text"
+            android:src="@drawable/ic_close" />
+    </LinearLayout>
+</LinearLayout>
