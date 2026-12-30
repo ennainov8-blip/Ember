@@ -47,4 +47,19 @@ public final class Core {
     public static native void allowSite(String host, boolean allowed);
 
     public static native String stats();
+
+    /** Klasifikasi URL media sebagai JSON, atau string kosong bila bukan media. */
+    public static native String classifyMedia(String url);
+
+    /** Bersihkan nama berkas agar aman di sistem berkas Android. */
+    public static native String sanitizeFilename(String name, String fallbackExt);
+
+    /** Simpan/perbarui catatan unduhan (JSON DownloadRecord). Mengembalikan id, atau -1 bila gagal. */
+    public static native long upsertDownload(String recordJson);
+
+    public static native String listDownloads();
+
+    public static native void removeDownload(long id);
+
+    public static native void clearFinishedDownloads();
 }

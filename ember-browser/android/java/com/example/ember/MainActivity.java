@@ -2,7 +2,6 @@ package com.example.ember;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentCallbacks2;
 import android.content.Context;
@@ -16,10 +15,10 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Debug;
-import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
+import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
@@ -51,6 +50,7 @@ import java.util.function.LongConsumer;
 
 /** Jendela utama: bilah bawah, daftar tab, dan perpindahan antar layar. */
 public class MainActivity extends Activity {
+    static final String ACTION_OPEN_DOWNLOADS = "com.example.ember.OPEN_DOWNLOADS";
     private static final int PICK_FILE = 1;
     private static final int MAX_THUMBS = 12;
 
@@ -82,6 +82,8 @@ public class MainActivity extends Activity {
     private TextView address;
     private TextView tabCount;
     private View btnTabs;
+    private View btnMedia;
+    private TextView mediaCount;
     private ImageButton btnSite;
     private ImageButton btnStar;
     private ImageButton btnReload;
@@ -163,8 +165,17 @@ public class MainActivity extends Activity {
     }
 
     private boolean openIntent(Intent intent) {
-        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return false;
+        if (intent == null) return false;
+        if (ACTION_OPEN_DOWNLOADS.equals(intent.getAction())) {
+            show(new DownloadsScreen(this));
+            return true;
+        }
+        if (!Intent.ACTION_VIEW.equals(intent.getAction())) return false;
         String url = intent.getDataString();
+        if (url != null && url.toLowerCase(java.util.Locale.ROOT).startsWith("magnet:")) {
+            askMagnet(url);
+            return true;
+        }
         if (!Ui.isWeb(url)) return false;
         if (active.home && !active.hasPage()) {
             open(url);
@@ -179,6 +190,10 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (intent != null && ACTION_OPEN_DOWNLOADS.equals(intent.getAction())) {
+            show(new DownloadsScreen(this));
+            return;
+        }
         if (openIntent(intent)) closeScreen();
     }
 
@@ -196,6 +211,8 @@ public class MainActivity extends Activity {
         address = findViewById(R.id.address);
         tabCount = findViewById(R.id.tabCount);
         btnTabs = findViewById(R.id.btnTabs);
+        btnMedia = findViewById(R.id.btnMedia);
+        mediaCount = findViewById(R.id.mediaCount);
         btnSite = findViewById(R.id.btnSite);
         btnStar = findViewById(R.id.btnStar);
         btnReload = findViewById(R.id.btnReload);
@@ -210,6 +227,7 @@ public class MainActivity extends Activity {
         pill.setBackground(pillHeat);
         pill.setOnClickListener(v -> show(new OmniScreen(this)));
         pill.setOnTouchListener(new PillSwipe());
+        btnMedia.setOnClickListener(v -> showMediaSheet(active));
 
         btnSite.setOnClickListener(v -> {
             if (active.home) show(new OmniScreen(this));
@@ -377,6 +395,17 @@ public class MainActivity extends Activity {
         }
         Ui.gone(btnStar, !page || active.error != null);
         Ui.gone(btnReload, !page);
+        // Tombol selalu ada di halaman web; hanya badge yang mengikuti saringan.
+        boolean showMedia = page && active.error == null && prefs.mediaAutoDetect();
+        int detected = showMedia ? active.mediaCount() : 0;
+        Ui.gone(btnMedia, !showMedia);
+        Ui.gone(mediaCount, detected == 0);
+        if (detected > 0) {
+            mediaCount.setText(detected > 9 ? "9+" : String.valueOf(detected));
+            btnMedia.setContentDescription(getString(R.string.media_detected_count, detected));
+        } else {
+            btnMedia.setContentDescription(getString(R.string.media_detected));
+        }
         enable(btnBack, canGoBack());
         enable(btnForward, canGoForward());
         btnHome.setImageTintList(ColorStateList.valueOf(
@@ -790,6 +819,31 @@ public class MainActivity extends Activity {
         refreshBar();
     }
 
+    void onMediaChanged(Tab tab) {
+        // Probe ukuran MP4 sejak terdeteksi agar saringan ukuran siap
+        // sebelum daftar dibuka.
+        for (MediaItem item : tab.mediaList()) {
+            if (item.size < 0 && !item.isHls() && !item.isDash() && !item.isBlob()
+                    && "video".equals(item.kind) && !item.probed) {
+                item.probed = true;
+                DownloadHub.get(this).probeMediaSize(item, (size, mime, guessedName) -> {
+                    if (size > 0) {
+                        item.size = size;
+                        handler.post(() -> {
+                            if (tab == active && !tab.home) refreshBar();
+                        });
+                    }
+                });
+            }
+        }
+        Runnable refresh = () -> {
+            if (tab == active && !tab.home) refreshBar();
+        };
+        handler.post(refresh);
+        // Cek ulang setelah batas tunggu untuk item yang infonya tidak pernah datang.
+        handler.postDelayed(refresh, MediaItem.CONFIRM_WAIT_MS + 100);
+    }
+
     void recordVisit(String url, String title) {
         Core.addVisit(url, title, System.currentTimeMillis());
         handler.removeCallbacks(flush);
@@ -845,12 +899,24 @@ public class MainActivity extends Activity {
                 this::startFinding);
         tile(sheet, menu, R.id.menuDesktop, R.drawable.ic_desktop, page, active.desktop, () -> {
             active.desktop = !active.desktop;
-            if (active.web != null) Pages.applyDesktop(active.web, active.desktop);
+            if (active.web != null) Pages.applyDesktop(active.web, active, active.desktop);
             reload();
         });
         menu.findViewById(R.id.menuDesktop).setContentDescription(getString(
                 active.desktop ? R.string.desktop_on : R.string.desktop_site));
 
+        int activeDl = DownloadHub.get(this).activeCount();
+        sheet.action(R.drawable.ic_download, getString(R.string.downloads),
+                activeDl > 0 ? getString(R.string.downloads_active_count, activeDl) : null,
+                () -> show(new DownloadsScreen(this)));
+        if (page && active.error == null && prefs.mediaAutoDetect()) {
+            int mediaHits = active.mediaCount();
+            if (mediaHits > 0) {
+                sheet.action(R.drawable.ic_video, getString(R.string.media_detected),
+                        getString(R.string.media_detected_count, mediaHits),
+                        () -> showMediaSheet(active));
+            }
+        }
         sheet.action(R.drawable.ic_bookmark, getString(R.string.bookmarks), null,
                 () -> show(new LibraryScreen(this, false)));
         sheet.action(R.drawable.ic_history, getString(R.string.history), null,
@@ -984,7 +1050,7 @@ public class MainActivity extends Activity {
                 () -> share(name, target));
         if (hasImage) {
             sheet.action(R.drawable.ic_download, getString(R.string.download), Ui.host(image),
-                    () -> download(image, agent, null, null, null));
+                    () -> download(image, agent, null, null, null, from.url, "file"));
         }
     }
 
@@ -1106,42 +1172,376 @@ public class MainActivity extends Activity {
                 : count == 0 ? "0" : (at + 1) + "/" + count);
     }
 
-    void askDownload(String url, String agent, String disposition, String type, String cookie) {
+    void askMagnet(String magnetUrl) {
+        Sheet sheet = sheet();
+        String name = "";
+        try {
+            String dn = Uri.parse(magnetUrl).getQueryParameter("dn");
+            if (dn != null) name = dn.trim();
+        } catch (Exception ignored) {
+        }
+        sheet.title(getString(R.string.dl_magnet_ask), name.isEmpty() ? magnetUrl : name);
+        final String fileName = name;
+        sheet.confirm(R.string.download, () -> {
+            requestNotifPermissionOnce();
+            DownloadHub.get(this).enqueue(magnetUrl, fileName, "", "torrent", "", "", null, "",
+                    (ok, engine, msg) -> {
+                        if (ok) {
+                            snack.show(getString(R.string.download_started, msg),
+                                    R.string.show, () -> show(new DownloadsScreen(this)));
+                        } else {
+                            snack.show(msg);
+                        }
+                    });
+            return true;
+        });
+    }
+
+    void showMediaSheet(Tab tab) {
+        // Probe ukuran MP4 yang belum diketahui agar saringan ukuran bekerja,
+        // lalu segarkan daftar sekali.
+        for (MediaItem item : tab.mediaList()) {
+            if (item.size < 0 && !item.isHls() && !item.isDash() && !item.isBlob()
+                    && "video".equals(item.kind) && !item.probed) {
+                item.probed = true;
+                DownloadHub.get(this).probeMediaSize(item, (size, mime, guessedName) -> {
+                    if (size > 0) {
+                        item.size = size;
+                        refreshBar();
+                    }
+                });
+            }
+        }
+        List<MediaItem> items = tab.mediaList();
+        Sheet sheet = sheet();
+        sheet.title(items.isEmpty()
+                        ? getString(R.string.media_empty)
+                        : getString(R.string.media_detected_count, items.size()),
+                Ui.host(tab.url));
+        sheet.action(R.drawable.ic_refresh, getString(R.string.media_rescan), null, () -> {
+            Pages.scanMedia(this, tab);
+            handler.postDelayed(() -> {
+                refreshBar();
+                showMediaSheet(tab);
+            }, 900);
+        });
+        sheet.action(R.drawable.ic_download, getString(R.string.downloads),
+                DownloadHub.get(this).engineSummary(),
+                () -> show(new DownloadsScreen(this)));
+        java.util.List<MediaItem> other = tab.mediaOtherList();
+        if (!other.isEmpty()) {
+            sheet.action(R.drawable.ic_info, "Lainnya (tersaring)",
+                    other.size() + " item tersaring", () -> showMediaOtherSheet(tab, other));
+        }
+        for (MediaItem item : items) {
+            int icon = "audio".equals(item.kind) ? R.drawable.ic_audio
+                    : "stream".equals(item.kind) ? R.drawable.ic_bolt
+                    : R.drawable.ic_video;
+            View row = sheet.action(icon, item.displayTitle(), item.subtitle(), () -> {
+                if (item.isBlob()) {
+                    snack.show(getString(R.string.media_blob_note));
+                } else if (item.isDash()) {
+                    showDashSheet(item);
+                } else if (item.isHls()) {
+                    showHlsSheet(item);
+                } else {
+                    showMediaDownloadSheet(item);
+                }
+            });
+            if (!item.isBlob()) {
+                android.widget.ImageView iv = row.findViewById(R.id.rowIcon);
+                iv.setImageTintList(ColorStateList.valueOf(getColor(R.color.ember)));
+                loadThumb(iv, item);
+            }
+        }
+    }
+
+    private void loadThumb(android.widget.ImageView iv, MediaItem item) {
+        if (item.thumb == null || item.thumb.isEmpty()) return;
+        String url = item.thumb;
+        new Thread(() -> {
+            try {
+                java.net.HttpURLConnection conn =
+                        (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                if (!item.userAgent.isEmpty()) conn.setRequestProperty("User-Agent", item.userAgent);
+                if (!item.pageUrl.isEmpty()) conn.setRequestProperty("Referer", item.pageUrl);
+                java.io.InputStream in = conn.getInputStream();
+                android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeStream(in);
+                in.close();
+                if (bmp == null) return;
+                handler.post(() -> {
+                    android.view.ViewGroup.LayoutParams lp = iv.getLayoutParams();
+                    lp.width = Ui.dp(this, 72);
+                    lp.height = Ui.dp(this, 42);
+                    iv.setLayoutParams(lp);
+                    iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+                    iv.setImageTintList(null);
+                    iv.setImageBitmap(bmp);
+                });
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
+    private void showMediaOtherSheet(Tab tab, java.util.List<MediaItem> other) {
+        Sheet sheet = sheet();
+        sheet.title("Lainnya (tersaring)", Ui.host(tab.url));
+        for (MediaItem item : other) {
+            sheet.action(R.drawable.ic_video, item.displayTitle(), item.subtitle(), () -> {
+                if (item.isBlob()) {
+                    snack.show(getString(R.string.media_blob_note));
+                } else if (item.isDash()) {
+                    showDashSheet(item);
+                } else if (item.isHls()) {
+                    showHlsSheet(item);
+                } else {
+                    showMediaDownloadSheet(item);
+                }
+            });
+        }
+    }
+
+    private void showMediaDownloadSheet(MediaItem item) {
+        DownloadHub hub = DownloadHub.get(this);
+        Sheet sheet = sheet();
+        sheet.title(item.displayTitle(), item.subtitle());
+        EditText nameField = sheet.field(R.string.download_name_hint, item.filename,
+                InputType.TYPE_CLASS_TEXT);
+        TextView infoRow = new TextView(this, null, 0, R.style.Text_Caption);
+        int side = Ui.dp(this, 20);
+        infoRow.setPadding(side, Ui.dp(this, 8), side, 0);
+        infoRow.setText(getString(R.string.media_download_aria2, hub.preferredEngineName()));
+        sheet.body.addView(infoRow);
+        sheet.confirm(R.string.download, () -> {
+            requestNotifPermissionOnce();
+            String name = nameField.getText().toString().trim();
+            if (name.isEmpty()) name = item.filename;
+            hub.enqueue(item.url, name, item.mime, item.kind,
+                    item.pageUrl, item.userAgent, null, item.origin,
+                    (ok, engine, msg) -> {
+                        if (ok) {
+                            snack.show(getString(R.string.download_started, msg),
+                                    R.string.show, () -> show(new DownloadsScreen(this)));
+                        } else {
+                            snack.show(msg);
+                        }
+                    });
+            return true;
+        });
+        sheet.action(R.drawable.ic_info, getString(R.string.media_probe_size), null, () ->
+                hub.probeMediaSize(item, (size, mime, guessedName) -> {
+                    if (size > 0) item.size = size;
+                    if (!mime.isEmpty()) item.mime = mime;
+                    if (!guessedName.isEmpty()) item.filename = guessedName;
+                    showMediaDownloadSheet(item);
+                }));
+        sheet.action(R.drawable.ic_copy, getString(R.string.copy_link), Ui.pretty(item.url), () -> {
+            Ui.copy(this, item.url);
+            snack.show(getString(R.string.copied));
+        });
+        sheet.action(R.drawable.ic_share, getString(R.string.share_link), null,
+                () -> share(item.displayTitle(), item.url));
+    }
+
+    private void showDashSheet(MediaItem item) {
+        DownloadHub hub = DownloadHub.get(this);
+        Sheet sheet = sheet();
+        sheet.title(item.displayTitle(), item.subtitle());
+        sheet.action(R.drawable.ic_video, getString(R.string.media_dash_download),
+                getString(R.string.media_dash_best), () -> {
+                    requestNotifPermissionOnce();
+                    startDashDownload(item, "", item.title.isEmpty() ? item.filename : item.title);
+                });
+        sheet.action(R.drawable.ic_layers, getString(R.string.media_dash_quality),
+                getString(R.string.media_dash_loading), () -> {
+                    String cookie = CookieManager.getInstance().getCookie(item.url);
+                    disk.execute(() -> {
+                        try {
+                            DashManifest.Manifest manifest = DashDownloader.parseManifest(
+                                    item.url, item.pageUrl, item.userAgent, cookie, item.origin);
+                            handler.post(() -> {
+                                if (manifest.dynamic) {
+                                    snack.show(getString(R.string.media_dash_live));
+                                    return;
+                                }
+                                if (manifest.encrypted) {
+                                    snack.show(getString(R.string.media_dash_encrypted));
+                                    return;
+                                }
+                                Sheet pick = sheet();
+                                pick.title(getString(R.string.media_dash_quality),
+                                        item.displayTitle());
+                                if (manifest.videos.isEmpty()) {
+                                    pick.action(R.drawable.ic_audio, manifest.audios.get(0).label(),
+                                            Ui.host(item.url), () -> startDashDownload(item, "",
+                                                    item.title.isEmpty() ? item.filename : item.title));
+                                } else {
+                                    for (DashManifest.Representation v : manifest.videos) {
+                                        pick.action(R.drawable.ic_video, v.label(),
+                                                Ui.host(item.url), () -> {
+                                                    requestNotifPermissionOnce();
+                                                    String base = (item.title.isEmpty()
+                                                            ? item.filename : item.title)
+                                                            + (v.height > 0 ? " " + v.height + "p" : "");
+                                                    startDashDownload(item, v.id, base);
+                                                });
+                                    }
+                                }
+                            });
+                        } catch (Exception error) {
+                            handler.post(() -> snack.show(error.getMessage() == null
+                                    ? getString(R.string.download_failed) : error.getMessage()));
+                        }
+                    });
+                });
+        sheet.action(R.drawable.ic_bolt, getString(R.string.media_dash_raw), null, () ->
+                hub.enqueue(item.url, item.filename, item.mime, "stream",
+                        item.pageUrl, item.userAgent, null, item.origin,
+                        (ok, engine, msg) -> snack.show(
+                                ok ? getString(R.string.download_started, msg) : msg)));
+        sheet.action(R.drawable.ic_copy, getString(R.string.copy_link), Ui.pretty(item.url), () -> {
+            Ui.copy(this, item.url);
+            snack.show(getString(R.string.copied));
+        });
+    }
+
+    private void startDashDownload(MediaItem item, String videoId, String baseName) {
+        DownloadHub.get(this).enqueueDash(item.url, baseName, videoId,
+                item.pageUrl, item.userAgent, item.origin, (ok, engine, msg) -> {
+                    if (ok) {
+                        snack.show(getString(R.string.download_started, msg),
+                                R.string.show, () -> show(new DownloadsScreen(this)));
+                    } else {
+                        snack.show(msg);
+                    }
+                });
+    }
+
+    private void showHlsSheet(MediaItem item) {
+        DownloadHub hub = DownloadHub.get(this);
+        Sheet sheet = sheet();
+        sheet.title(item.displayTitle(), item.subtitle());
+        sheet.action(R.drawable.ic_video, getString(R.string.media_hls_download),
+                getString(R.string.media_hls_best), () -> {
+                    requestNotifPermissionOnce();
+                    hub.enqueueHls(item.url, item.title.isEmpty() ? item.filename : item.title,
+                            item.pageUrl, item.userAgent, item.origin,
+                            (ok, engine, msg) -> {
+                                if (ok) {
+                                    snack.show(getString(R.string.download_started, msg),
+                                            R.string.show, () -> show(new DownloadsScreen(this)));
+                                } else {
+                                    snack.show(msg);
+                                }
+                            });
+                });
+        sheet.action(R.drawable.ic_layers, getString(R.string.media_hls_quality),
+                getString(R.string.media_hls_loading), () -> {
+                    String cookie = CookieManager.getInstance().getCookie(item.url);
+                    disk.execute(() -> {
+                        try {
+                            HlsDownloader.Playlist playlist = HlsDownloader.parsePlaylist(
+                                    item.url, item.pageUrl, item.userAgent, cookie, item.origin);
+                            handler.post(() -> {
+                                if (playlist.encrypted) {
+                                    snack.show(getString(R.string.media_hls_encrypted));
+                                    return;
+                                }
+                                if (playlist.isMaster()) {
+                                    Sheet pick = sheet();
+                                    pick.title(getString(R.string.media_hls_quality),
+                                            item.displayTitle());
+                                    for (HlsDownloader.Variant v : playlist.variants) {
+                                        pick.action(R.drawable.ic_video, v.label(),
+                                                Ui.host(v.url), () -> {
+                                                    requestNotifPermissionOnce();
+                                                    String base = (item.title.isEmpty()
+                                                            ? item.filename : item.title)
+                                                            + (v.height > 0 ? " " + v.height + "p" : "");
+                                                    hub.enqueueHls(v.url, base, item.pageUrl,
+                                                            item.userAgent, item.origin,
+                                                            (ok, engine, msg) -> snack.show(
+                                                                    ok ? getString(R.string.download_started, msg) : msg,
+                                                                    R.string.show,
+                                                                    () -> show(new DownloadsScreen(this))));
+                                                });
+                                    }
+                                } else if (!playlist.segments.isEmpty()) {
+                                    hub.enqueueHls(item.url, item.title.isEmpty()
+                                                    ? item.filename : item.title,
+                                            item.pageUrl, item.userAgent, item.origin,
+                                            (ok, engine, msg) -> snack.show(
+                                                    ok ? getString(R.string.download_started, msg) : msg,
+                                                    R.string.show,
+                                                    () -> show(new DownloadsScreen(this))));
+                                } else {
+                                    snack.show(getString(R.string.media_hls_empty));
+                                }
+                            });
+                        } catch (Exception error) {
+                            handler.post(() -> snack.show(getString(R.string.download_failed)));
+                        }
+                    });
+                });
+        sheet.action(R.drawable.ic_bolt, getString(R.string.media_hls_raw), null, () ->
+                hub.enqueue(item.url, item.filename, item.mime, "stream",
+                        item.pageUrl, item.userAgent, null, item.origin,
+                        (ok, engine, msg) -> snack.show(
+                                ok ? getString(R.string.download_started, msg) : msg)));
+        sheet.action(R.drawable.ic_copy, getString(R.string.copy_link), Ui.pretty(item.url), () -> {
+            Ui.copy(this, item.url);
+            snack.show(getString(R.string.copied));
+        });
+    }
+
+    void askDownload(String url, String agent, String disposition, String type,
+                     String cookie, String referer) {
         if (!Ui.isWeb(url)) {
             snack.show(getString(R.string.download_failed));
             return;
         }
+        String guessed = URLUtil.guessFileName(url, disposition, type);
+        DownloadHub hub = DownloadHub.get(this);
         Sheet sheet = sheet();
         sheet.title(getString(R.string.download_ask),
-                URLUtil.guessFileName(url, disposition, type) + "\n" + Ui.host(url));
+                guessed + "\n" + Ui.host(url) + " • " + hub.preferredEngineName());
         sheet.confirm(R.string.download, () -> {
-            download(url, agent, disposition, type, cookie);
+            download(url, agent, disposition, type, cookie, referer, kindFromMime(type));
             return true;
         });
     }
 
     private void download(String url, String agent, String disposition, String type,
-                          String cookie) {
+                          String cookie, String referer, String kind) {
+        requestNotifPermissionOnce();
         String name = URLUtil.guessFileName(url, disposition, type);
-        try {
-            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
-            if (type != null && !type.isEmpty()) request.setMimeType(type);
-            if (agent != null) request.addRequestHeader("User-Agent", agent);
-            if (cookie != null) request.addRequestHeader("Cookie", cookie);
-            request.setTitle(name);
-            request.setNotificationVisibility(
-                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            // Sebelum Android 10 folder umum butuh izin; pakai folder aplikasi.
-            if (Build.VERSION.SDK_INT >= 29) {
-                request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
-            } else {
-                request.setDestinationInExternalFilesDir(this,
-                        Environment.DIRECTORY_DOWNLOADS, name);
-            }
-            getSystemService(DownloadManager.class).enqueue(request);
-            snack.show(getString(R.string.download_started, name));
-        } catch (Exception error) {
-            snack.show(getString(R.string.download_failed));
+        DownloadHub.get(this).enqueue(url, name, type, kind, referer, agent, cookie, "",
+                (ok, engine, msg) -> {
+                    if (ok) {
+                        snack.show(getString(R.string.download_started, msg),
+                                R.string.show, () -> show(new DownloadsScreen(this)));
+                    } else {
+                        snack.show(msg);
+                    }
+                });
+    }
+
+    private static String kindFromMime(String mime) {
+        if (mime == null) return "file";
+        String lower = mime.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("video/")) return "video";
+        if (lower.startsWith("audio/")) return "audio";
+        if (lower.contains("mpegurl") || lower.contains("dash")) return "stream";
+        return "file";
+    }
+
+    private void requestNotifPermissionOnce() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);
         }
     }
 

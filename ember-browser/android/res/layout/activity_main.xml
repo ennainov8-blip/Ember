@@ -49,6 +49,39 @@
                     android:maxLines="1"
                     android:ellipsize="end"
                     android:text="@string/address_hint" />
+                <FrameLayout
+                    android:id="@+id/btnMedia"
+                    android:layout_width="44dp"
+                    android:layout_height="48dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:visibility="gone"
+                    android:contentDescription="@string/media_detected">
+                    <ImageView
+                        android:layout_width="22dp"
+                        android:layout_height="22dp"
+                        android:layout_gravity="center"
+                        android:src="@drawable/ic_download"
+                        android:tint="@color/ember"
+                        android:importantForAccessibility="no" />
+                    <TextView
+                        android:id="@+id/mediaCount"
+                        android:layout_width="wrap_content"
+                        android:layout_height="16dp"
+                        android:minWidth="16dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:layout_gravity="top|end"
+                        android:layout_marginTop="7dp"
+                        android:layout_marginEnd="4dp"
+                        android:gravity="center"
+                        android:background="@drawable/bg_badge"
+                        android:fontFamily="@font/gabarito"
+                        android:textColor="@color/on_ember"
+                        android:textSize="10sp"
+                        android:importantForAccessibility="no" />
+                </FrameLayout>
                 <ImageButton
                     android:id="@+id/btnStar"
                     style="@style/IconButton.Pill"

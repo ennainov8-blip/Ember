@@ -13,6 +13,7 @@ import android.os.Looper;
 import android.os.Message;
 import android.view.View;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
@@ -24,11 +25,61 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.ByteArrayInputStream;
 import java.util.Collections;
+import java.util.Map;
 
 /** Membuat WebView untuk sebuah tab dan meneruskan kejadiannya ke {@link MainActivity}. */
 final class Pages {
+    /** Skrip ringan dan idempoten untuk mendeteksi elemen video/audio/source di DOM. */
+    private static final String MEDIA_SNIFFER_JS =
+            "(function(){"
+            + "if(window.__emberMediaInstalled){window.__emberMediaScan&&window.__emberMediaScan();return;}"
+            + "window.__emberMediaInstalled=true;"
+            + "var timer=null,last='';"
+            + "function collect(){"
+            + "var out=[],seen={};"
+            + "function push(u,kind,mime,w,h,dur,poster,preview){"
+            + "if(!u||seen[u])return;"
+            + "if(u.indexOf('data:')===0)return;"
+            + "seen[u]=1;"
+            + "out.push({url:u,kind:kind,mime:mime||'',width:w||0,height:h||0,"
+            + "duration:isFinite(dur)?dur:0,title:document.title||'',poster:poster||'',preview:preview?1:0});"
+            + "}"
+            + "var ogEl=document.querySelector('meta[property=\"og:image\"]');"
+            + "var og=ogEl?ogEl.content:'';"
+            + "var vids=document.querySelectorAll('video');"
+            + "for(var i=0;i<vids.length;i++){var v=vids[i];"
+            + "var s=v.currentSrc||v.src||v.getAttribute('src');"
+            + "if(s)push(s,s.indexOf('blob:')===0?'blob':'video','',v.videoWidth,v.videoHeight,v.duration,v.poster||og,(v.muted&&(v.autoplay||v.loop))?1:0);"
+            + "var srcs=v.querySelectorAll('source');"
+            + "for(var j=0;j<srcs.length;j++){var sc=srcs[j];"
+            + "if(sc.src)push(sc.src,sc.src.indexOf('blob:')===0?'blob':'video',sc.type,v.videoWidth,v.videoHeight,v.duration,v.poster||og,(v.muted&&(v.autoplay||v.loop))?1:0);}"
+            + "}"
+            + "var auds=document.querySelectorAll('audio');"
+            + "for(var a=0;a<auds.length;a++){var au=auds[a];"
+            + "var as=au.currentSrc||au.src||au.getAttribute('src');"
+            + "if(as)push(as,as.indexOf('blob:')===0?'blob':'audio','',0,0,au.duration);"
+            + "var asrcs=au.querySelectorAll('source');"
+            + "for(var b=0;b<asrcs.length;b++){var asc=asrcs[b];"
+            + "if(asc.src)push(asc.src,asc.src.indexOf('blob:')===0?'blob':'audio',asc.type,0,0,au.duration);}"
+            + "}"
+            + "if(out.length>0&&window.EmberMedia){"
+            + "var str=JSON.stringify(out.slice(0,30));"
+            + "if(str!==last){last=str;try{window.EmberMedia.report(str);}catch(e){}}"
+            + "}"
+            + "}"
+            + "function schedule(){if(timer)clearTimeout(timer);timer=setTimeout(collect,700);}"
+            + "window.__emberMediaScan=function(){last='';collect();};"
+            + "document.addEventListener('play',schedule,true);"
+            + "document.addEventListener('loadedmetadata',schedule,true);"
+            + "try{new MutationObserver(schedule).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}"
+            + "setTimeout(collect,600);"
+            + "})();";
+
     private Pages() {
     }
 
@@ -60,7 +111,12 @@ final class Pages {
         web.destroy();
     }
 
-    static void applyDesktop(WebView web, boolean desktop) {
+    static void scanMedia(MainActivity app, Tab tab) {
+        if (tab == null || tab.web == null || !app.prefs.mediaAutoDetect()) return;
+        tab.web.evaluateJavascript(MEDIA_SNIFFER_JS, null);
+    }
+
+    static void applyDesktop(WebView web, Tab tab, boolean desktop) {
         WebSettings settings = web.getSettings();
         settings.setUserAgentString(null);
         if (desktop) {
@@ -71,9 +127,10 @@ final class Pages {
                     + "(KHTML, like Gecko) " + (chrome.find() ? chrome.group() : "Chrome/120.0.0.0")
                     + " Safari/537.36");
         }
+        if (tab != null) tab.lastUserAgent = settings.getUserAgentString();
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     private static WebView create(MainActivity app, Tab tab) {
         WebView view = new WebView(app);
         WebSettings settings = view.getSettings();
@@ -86,13 +143,14 @@ final class Pages {
         settings.setUseWideViewPort(true);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
-        applyDesktop(view, tab.desktop);
+        applyDesktop(view, tab, tab.desktop);
 
+        view.addJavascriptInterface(new MediaBridge(app, tab), "EmberMedia");
         view.setWebViewClient(new Client(app, tab));
         view.setWebChromeClient(new Chrome(app, tab));
         view.setDownloadListener((url, agent, disposition, type, length) ->
                 app.askDownload(url, agent, disposition, type,
-                        CookieManager.getInstance().getCookie(url)));
+                        CookieManager.getInstance().getCookie(url), tab.url));
         view.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
             if (app.active() == tab) app.onPageScroll(y, y - oldY);
         });
@@ -123,6 +181,97 @@ final class Pages {
         return true;
     }
 
+    private static final class MediaBridge {
+        private final MainActivity app;
+        private final Tab tab;
+
+        MediaBridge(MainActivity app, Tab tab) {
+            this.app = app;
+            this.tab = tab;
+        }
+
+        @JavascriptInterface
+        public void report(String rawJson) {
+            if (!app.prefs.mediaAutoDetect() || rawJson == null || rawJson.length() > 64 * 1024) {
+                return;
+            }
+            boolean changed = false;
+            String pageUrl = tab.url;
+            String agent = tab.lastUserAgent;
+            String origin = originOf(pageUrl);
+            try {
+                JSONArray array = new JSONArray(rawJson);
+                int count = Math.min(array.length(), 30);
+                for (int i = 0; i < count; i++) {
+                    JSONObject obj = array.optJSONObject(i);
+                    if (obj == null) continue;
+                    String url = obj.optString("url", "").trim();
+                    if (url.isEmpty()) continue;
+                    boolean isBlob = url.startsWith("blob:");
+                    if (!isBlob && !Ui.isWeb(url)) continue;
+
+                    String kind = obj.optString("kind", "video");
+                    String mime = obj.optString("mime", "");
+                    String pageTitle = obj.optString("title", "").trim();
+                    String ext = "";
+                    boolean isStream = false;
+                    String filename = "";
+                    if (!isBlob) {
+                        String classified = Core.classifyMedia(url);
+                        if (!classified.isEmpty()) {
+                            JSONObject meta = new JSONObject(classified);
+                            if (meta.optBoolean("is_segment")) continue;
+                            kind = meta.optString("kind", kind);
+                            if (mime.isEmpty()) mime = meta.optString("mime", "");
+                            ext = meta.optString("ext", "");
+                            isStream = meta.optBoolean("is_stream");
+                            filename = meta.optString("filename", "");
+                        }
+                    } else {
+                        kind = "blob";
+                    }
+                    if (!isBlob && !pageTitle.isEmpty()) {
+                        String fallbackExt = ext.isEmpty()
+                                ? ("audio".equals(kind) ? "mp3" : "mp4") : ext;
+                        filename = Core.sanitizeFilename(pageTitle, fallbackExt);
+                    }
+                    MediaItem item = new MediaItem(url, pageUrl, agent, origin,
+                            mime, kind, ext, pageTitle, filename, isStream, true);
+                    item.width = obj.optInt("width");
+                    item.height = obj.optInt("height");
+                    item.duration = obj.optDouble("duration", 0);
+                    item.thumb = obj.optString("poster", "");
+                    item.preview = obj.optInt("preview", 0) == 1;
+                    if (tab.addMedia(item)) changed = true;
+                }
+            } catch (Exception ignored) {
+            }
+            if (changed) app.onMediaChanged(tab);
+        }
+    }
+
+    private static String originOf(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try {
+            Uri uri = Uri.parse(url);
+            String scheme = uri.getScheme();
+            String authority = uri.getEncodedAuthority();
+            if (scheme != null && authority != null) return scheme + "://" + authority;
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private static String header(Map<String, String> headers, String name) {
+        if (headers == null) return "";
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (name.equalsIgnoreCase(entry.getKey())) {
+                return entry.getValue() == null ? "" : entry.getValue();
+            }
+        }
+        return "";
+    }
+
     private static final class Client extends WebViewClient {
         private final MainActivity app;
         private final Tab tab;
@@ -144,6 +293,11 @@ final class Pages {
                 case "blob":
                 case "javascript":
                     return false;
+                case "magnet":
+                    if (request.isForMainFrame() && app.active() == tab) {
+                        app.askMagnet(uri.toString());
+                    }
+                    return true;
                 default:
                     if (request.isForMainFrame() && app.active() == tab) {
                         app.askExternal(uri.toString());
@@ -157,13 +311,55 @@ final class Pages {
             // Halaman yang sengaja dibuka tidak diblokir, hanya isinya.
             if (request.isForMainFrame()) return null;
             String url = request.getUrl().toString();
-            if (!Core.shouldBlock(url, tab.url)) return null;
-            synchronized (tab.blocked) {
-                tab.blocked.merge(Ui.host(url), 1, Integer::sum);
+            if (Core.shouldBlock(url, tab.url)) {
+                synchronized (tab.blocked) {
+                    tab.blocked.merge(Ui.host(url), 1, Integer::sum);
+                }
+                return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
+                        Collections.singletonMap("Cache-Control", "no-store"),
+                        new ByteArrayInputStream(new byte[0]));
             }
-            return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
-                    Collections.singletonMap("Cache-Control", "no-store"),
-                    new ByteArrayInputStream(new byte[0]));
+            if (app.prefs.mediaAutoDetect()) {
+                sniffMedia(url, request.getRequestHeaders());
+            }
+            return null;
+        }
+
+        private void sniffMedia(String url, Map<String, String> headers) {
+            try {
+                String classified = Core.classifyMedia(url);
+                if (classified == null || classified.isEmpty()) return;
+                JSONObject meta = new JSONObject(classified);
+                if (meta.optBoolean("is_segment")) return;
+                String pageUrl = tab.url;
+                String referer = header(headers, "Referer");
+                if (referer.isEmpty()) referer = pageUrl;
+                String agent = header(headers, "User-Agent");
+                if (agent.isEmpty()) agent = tab.lastUserAgent;
+                String origin = header(headers, "Origin");
+                if (origin.isEmpty()) origin = originOf(referer);
+                String pageTitle = tab.title;
+                String filename = meta.optString("filename", "");
+                if (filename.startsWith("ember-media") && !pageTitle.isEmpty()) {
+                    filename = Core.sanitizeFilename(pageTitle, meta.optString("ext", ""));
+                }
+                MediaItem item = new MediaItem(
+                        url,
+                        referer,
+                        agent,
+                        origin,
+                        meta.optString("mime", ""),
+                        meta.optString("kind", "video"),
+                        meta.optString("ext", ""),
+                        pageTitle,
+                        filename,
+                        meta.optBoolean("is_stream"),
+                        false);
+                if (tab.addMedia(item)) {
+                    app.onMediaChanged(tab);
+                }
+            } catch (Exception ignored) {
+            }
         }
 
         @Override
@@ -178,6 +374,7 @@ final class Pages {
             synchronized (tab.blocked) {
                 tab.blocked.clear();
             }
+            tab.clearMedia();
             app.onTabChanged(tab);
         }
 
@@ -193,6 +390,9 @@ final class Pages {
         public void onPageFinished(WebView view, String url) {
             tab.loading = false;
             app.onTabChanged(tab);
+            if (app.prefs.mediaAutoDetect() && tab.error == null && Ui.isWeb(url)) {
+                view.evaluateJavascript(MEDIA_SNIFFER_JS, null);
+            }
         }
 
         @Override

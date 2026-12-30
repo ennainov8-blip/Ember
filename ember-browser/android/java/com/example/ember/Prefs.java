@@ -78,6 +78,79 @@ final class Prefs {
         store.edit().putInt("awake", value).apply();
     }
 
+    /** Mode mesin unduhan: 0 otomatis, 1 aria2c lokal, 2 aria2c RPC eksternal, 3 DownloadManager. */
+    static final int DL_AUTO = 0;
+    static final int DL_ARIA2_LOCAL = 1;
+    static final int DL_ARIA2_REMOTE = 2;
+    static final int DL_SYSTEM = 3;
+
+    int downloadEngine() {
+        int value = store.getInt("dl_engine", DL_AUTO);
+        return value < 0 || value > DL_SYSTEM ? DL_AUTO : value;
+    }
+
+    void downloadEngine(int value) {
+        store.edit().putInt("dl_engine", value).apply();
+    }
+
+    boolean useAria2() {
+        return store.getBoolean("dl_use_aria2", true);
+    }
+
+    void useAria2(boolean value) {
+        store.edit().putBoolean("dl_use_aria2", value).apply();
+    }
+
+    boolean mediaAutoDetect() {
+        return store.getBoolean("dl_media_auto", true);
+    }
+
+    void mediaAutoDetect(boolean value) {
+        store.edit().putBoolean("dl_media_auto", value).apply();
+    }
+
+    boolean saveToPublicDownloads() {
+        return store.getBoolean("dl_public_save", true);
+    }
+
+    void saveToPublicDownloads(boolean value) {
+        store.edit().putBoolean("dl_public_save", value).apply();
+    }
+
+    int aria2Connections() {
+        int value = store.getInt("dl_connections", 8);
+        return Math.max(1, Math.min(16, value));
+    }
+
+    void aria2Connections(int value) {
+        store.edit().putInt("dl_connections", Math.max(1, Math.min(16, value))).apply();
+    }
+
+    int aria2Concurrent() {
+        int value = store.getInt("dl_concurrent", 3);
+        return Math.max(1, Math.min(8, value));
+    }
+
+    void aria2Concurrent(int value) {
+        store.edit().putInt("dl_concurrent", Math.max(1, Math.min(8, value))).apply();
+    }
+
+    String aria2RpcUrl() {
+        return store.getString("dl_rpc_url", "http://127.0.0.1:6800/jsonrpc").trim();
+    }
+
+    void aria2RpcUrl(String value) {
+        store.edit().putString("dl_rpc_url", value == null ? "" : value.trim()).apply();
+    }
+
+    String aria2RpcSecret() {
+        return store.getString("dl_rpc_secret", "").trim();
+    }
+
+    void aria2RpcSecret(String value) {
+        store.edit().putString("dl_rpc_secret", value == null ? "" : value.trim()).apply();
+    }
+
     List<Shortcut> shortcuts() {
         List<Shortcut> list = new ArrayList<>();
         String saved = store.getString("shortcuts", null);

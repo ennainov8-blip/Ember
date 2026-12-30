@@ -1,4 +1,4 @@
-//! Core Ember: bookmark, riwayat, saran alamat, dan pemblokir iklan.
+//! Core Ember: bookmark, riwayat, unduhan, deteksi media, saran alamat, dan pemblokir iklan.
 //!
 //! `Store` berisi semua logika tanpa JNI supaya bisa diuji dengan `cargo test`;
 //! fungsi `Java_com_example_ember_Core_*` di bawah hanya jembatan tipis.
@@ -35,6 +35,7 @@ const DEFAULT_BLOCKLIST: &[&str] = &[
 ];
 
 const MAX_HISTORY: usize = 1500;
+const MAX_DOWNLOADS: usize = 500;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Bookmark {
@@ -66,6 +67,52 @@ struct HistoryFile {
     visits: Vec<Visit>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct DownloadRecord {
+    id: u64,
+    /// Pengenal mesin: GID aria2, "dm:<id>", "hls:<id>", atau "dash:<id>".
+    gid: String,
+    /// "aria2", "hls", "dash", atau "dm".
+    engine: String,
+    url: String,
+    filename: String,
+    path: String,
+    content_uri: String,
+    mime: String,
+    /// "video", "audio", "stream", "torrent", atau "file".
+    kind: String,
+    referer: String,
+    user_agent: String,
+    stream_id: String,
+    /// "queued", "active", "paused", "complete", atau "error".
+    status: String,
+    total: i64,
+    done: i64,
+    speed: i64,
+    connections: u32,
+    error: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct DownloadFile {
+    next_id: u64,
+    /// Terlama di depan, terbaru di belakang.
+    items: Vec<DownloadRecord>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct MediaMatch {
+    kind: &'static str,
+    mime: &'static str,
+    ext: &'static str,
+    is_stream: bool,
+    is_segment: bool,
+    filename: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Shield {
@@ -94,11 +141,13 @@ struct Store {
     rules: HashSet<String>,
     marks: BookmarkFile,
     history: HistoryFile,
+    downloads: DownloadFile,
     shield: Shield,
     blocked_hits: u64,
     requests_seen: u64,
     history_dirty: bool,
     shield_dirty: bool,
+    downloads_dirty: bool,
 }
 
 fn read_json<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> T {
@@ -191,6 +240,320 @@ fn words_of(query: &str) -> Vec<String> {
     query.to_lowercase().split_whitespace().map(str::to_string).collect()
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn sanitize_filename(name: &str, fallback_ext: &str) -> String {
+    let decoded = percent_decode(name);
+    let base = decoded.rsplit(['/', '\\']).next().unwrap_or(&decoded);
+    let mut clean = String::with_capacity(base.len());
+    for ch in base.chars() {
+        let bad = ch.is_control()
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        if bad {
+            clean.push('_');
+        } else {
+            clean.push(ch);
+        }
+    }
+    let clean = clean.trim().trim_matches('.').to_string();
+    let mut clean = if clean.is_empty() {
+        if fallback_ext.is_empty() {
+            "ember-download".to_string()
+        } else {
+            format!("ember-media.{fallback_ext}")
+        }
+    } else {
+        clean
+    };
+    if !fallback_ext.is_empty() && !clean.to_ascii_lowercase().ends_with(&format!(".{fallback_ext}")) {
+        if let Some((stem, existing_ext)) = clean.rsplit_once('.') {
+            if existing_ext.len() > 5 || existing_ext.is_empty() || stem.is_empty() {
+                clean.push('.');
+                clean.push_str(fallback_ext);
+            }
+        } else {
+            clean.push('.');
+            clean.push_str(fallback_ext);
+        }
+    }
+    // Batasi panjang agar aman di FAT32/Android (255 byte) termasuk sufiks renama otomatis.
+    if clean.chars().count() > 120 {
+        let (stem, ext) = match clean.rsplit_once('.') {
+            Some((s, e)) if e.len() <= 8 => (s, format!(".{e}")),
+            _ => (clean.as_str(), String::new()),
+        };
+        let keep = 120usize.saturating_sub(ext.chars().count());
+        let mut short: String = stem.chars().take(keep).collect();
+        short.push_str(&ext);
+        clean = short;
+    }
+    clean
+}
+
+fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case(key) && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn path_ext(path: &str) -> Option<String> {
+    let file = path.rsplit('/').next()?;
+    let (_, ext) = file.rsplit_once('.')?;
+    let ext = ext.to_ascii_lowercase();
+    if ext.is_empty() || ext.len() > 8 {
+        None
+    } else {
+        Some(ext)
+    }
+}
+
+fn media_info_for_ext(ext: &str) -> Option<(&'static str, &'static str, bool, bool)> {
+    // (kind, mime, is_stream, is_segment)
+    match ext {
+        "mp4" | "m4v" => Some(("video", "video/mp4", false, false)),
+        "webm" => Some(("video", "video/webm", false, false)),
+        "mkv" => Some(("video", "video/x-matroska", false, false)),
+        "mov" => Some(("video", "video/quicktime", false, false)),
+        "avi" => Some(("video", "video/x-msvideo", false, false)),
+        "flv" => Some(("video", "video/x-flv", false, false)),
+        "3gp" => Some(("video", "video/3gpp", false, false)),
+        "ogv" => Some(("video", "video/ogg", false, false)),
+        "mp3" => Some(("audio", "audio/mpeg", false, false)),
+        "m4a" => Some(("audio", "audio/mp4", false, false)),
+        "aac" => Some(("audio", "audio/aac", false, false)),
+        "ogg" => Some(("audio", "audio/ogg", false, false)),
+        "opus" => Some(("audio", "audio/opus", false, false)),
+        "flac" => Some(("audio", "audio/flac", false, false)),
+        "wav" => Some(("audio", "audio/wav", false, false)),
+        "weba" => Some(("audio", "audio/webm", false, false)),
+        "m3u8" => Some(("stream", "application/vnd.apple.mpegurl", true, false)),
+        "mpd" => Some(("stream", "application/dash+xml", true, false)),
+        "ts" | "m4s" | "m4f" | "cmfv" | "cmfa" => Some(("video", "video/mp2t", false, true)),
+        _ => None,
+    }
+}
+
+fn media_info_for_mime(mime: &str) -> Option<(&'static str, &'static str, &'static str, bool)> {
+    let lower = percent_decode(mime).to_ascii_lowercase();
+    let base = lower.split(';').next().unwrap_or(&lower).trim();
+    match base {
+        "video/mp4" | "video/m4v" => Some(("video", "video/mp4", "mp4", false)),
+        "video/webm" => Some(("video", "video/webm", "webm", false)),
+        "video/x-matroska" => Some(("video", "video/x-matroska", "mkv", false)),
+        "video/quicktime" => Some(("video", "video/quicktime", "mov", false)),
+        "video/x-flv" => Some(("video", "video/x-flv", "flv", false)),
+        "video/3gpp" => Some(("video", "video/3gpp", "3gp", false)),
+        "video/ogg" => Some(("video", "video/ogg", "ogv", false)),
+        "audio/mpeg" | "audio/mp3" => Some(("audio", "audio/mpeg", "mp3", false)),
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Some(("audio", "audio/mp4", "m4a", false)),
+        "audio/aac" => Some(("audio", "audio/aac", "aac", false)),
+        "audio/ogg" => Some(("audio", "audio/ogg", "ogg", false)),
+        "audio/opus" => Some(("audio", "audio/opus", "opus", false)),
+        "audio/flac" => Some(("audio", "audio/flac", "flac", false)),
+        "audio/wav" | "audio/x-wav" => Some(("audio", "audio/wav", "wav", false)),
+        "audio/webm" => Some(("audio", "audio/webm", "weba", false)),
+        "application/vnd.apple.mpegurl" | "application/x-mpegurl" => {
+            Some(("stream", "application/vnd.apple.mpegurl", "m3u8", true))
+        }
+        "application/dash+xml" => Some(("stream", "application/dash+xml", "mpd", true)),
+        _ => None,
+    }
+}
+
+fn is_noise_media_url(url_lower: &str) -> bool {
+    const NOISE: &[&str] = &[
+        "1x1",
+        "pixel",
+        "beacon",
+        "spacer",
+        "blank.",
+        "sprite",
+        "favicon",
+        "analytics",
+        "/ping",
+        "/collect",
+        "/log?",
+        "/ads/",
+        "/adserver",
+    ];
+    NOISE.iter().any(|needle| url_lower.contains(needle))
+}
+
+fn classify_media(url: &str) -> Option<MediaMatch> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    if is_noise_media_url(&lower) {
+        return None;
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (base, query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
+    let path_part = base
+        .split_once("://")
+        .map_or("", |(_, rest)| rest.split_once('/').map_or("", |(_, p)| p));
+    let decoded_path = percent_decode(path_part);
+
+    // 1. Cek ekstensi langsung di path.
+    if let Some(ext) = path_ext(&decoded_path) {
+        if let Some((kind, mime, is_stream, is_segment)) = media_info_for_ext(&ext) {
+            // Hindari potongan segmen HLS/DASH yang membanjiri daftar media.
+            let seg_noise = is_segment
+                || (ext == "ts"
+                    && (lower.contains("seg") || lower.contains("chunk") || lower.contains("frag")));
+            if seg_noise {
+                return Some(MediaMatch {
+                    kind,
+                    mime,
+                    ext: match ext.as_str() {
+                        "ts" => "ts",
+                        "m4s" => "m4s",
+                        "m4f" => "m4f",
+                        "cmfv" => "cmfv",
+                        _ => "cmfa",
+                    },
+                    is_stream: false,
+                    is_segment: true,
+                    filename: sanitize_filename(
+                        decoded_path.rsplit('/').next().unwrap_or("segment"),
+                        &ext,
+                    ),
+                });
+            }
+            let static_ext = match ext.as_str() {
+                "mp4" => "mp4",
+                "m4v" => "m4v",
+                "webm" => "webm",
+                "mkv" => "mkv",
+                "mov" => "mov",
+                "avi" => "avi",
+                "flv" => "flv",
+                "3gp" => "3gp",
+                "ogv" => "ogv",
+                "mp3" => "mp3",
+                "m4a" => "m4a",
+                "aac" => "aac",
+                "ogg" => "ogg",
+                "opus" => "opus",
+                "flac" => "flac",
+                "wav" => "wav",
+                "weba" => "weba",
+                "m3u8" => "m3u8",
+                "mpd" => "mpd",
+                _ => "bin",
+            };
+            let raw_name = decoded_path.rsplit('/').next().unwrap_or("media");
+            return Some(MediaMatch {
+                kind,
+                mime,
+                ext: static_ext,
+                is_stream,
+                is_segment: false,
+                filename: sanitize_filename(raw_name, static_ext),
+            });
+        }
+    }
+
+    // 2. Cek petunjuk Smooth Streaming (/manifest).
+    if decoded_path.to_ascii_lowercase().contains(".ism/manifest") {
+        return Some(MediaMatch {
+            kind: "stream",
+            mime: "application/vnd.ms-sstr+xml",
+            ext: "ism",
+            is_stream: true,
+            is_segment: false,
+            filename: sanitize_filename("stream.ism", "ism"),
+        });
+    }
+
+    // 3. Cek petunjuk MIME/format di query parameter (umum pada CDN video/audio).
+    for key in ["mime", "content-type", "content_type", "type"] {
+        if let Some(val) = query_value(query, key) {
+            if let Some((kind, mime, ext, is_stream)) = media_info_for_mime(val) {
+                let raw_name = query_value(query, "title")
+                    .or_else(|| query_value(query, "filename"))
+                    .or_else(|| query_value(query, "name"))
+                    .or_else(|| decoded_path.rsplit('/').next().filter(|s| !s.is_empty()))
+                    .unwrap_or("ember-media");
+                return Some(MediaMatch {
+                    kind,
+                    mime,
+                    ext,
+                    is_stream,
+                    is_segment: false,
+                    filename: sanitize_filename(raw_name, ext),
+                });
+            }
+        }
+    }
+
+    // 4. Cek parameter file/format bernilai ekstensi media.
+    for key in ["format", "ext"] {
+        if let Some(val) = query_value(query, key) {
+            let ext = val.trim_start_matches('.').to_ascii_lowercase();
+            if let Some((kind, mime, is_stream, false)) = media_info_for_ext(&ext) {
+                let static_ext = match ext.as_str() {
+                    "mp4" => "mp4",
+                    "webm" => "webm",
+                    "mkv" => "mkv",
+                    "mp3" => "mp3",
+                    "m4a" => "m4a",
+                    "aac" => "aac",
+                    "m3u8" => "m3u8",
+                    "mpd" => "mpd",
+                    _ => continue,
+                };
+                let raw_name = decoded_path
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ember-media");
+                return Some(MediaMatch {
+                    kind,
+                    mime,
+                    ext: static_ext,
+                    is_stream,
+                    is_segment: false,
+                    filename: sanitize_filename(raw_name, static_ext),
+                });
+            }
+        }
+    }
+
+    None
+}
+
 impl Store {
     fn open(dir: PathBuf) -> Self {
         let mut rules: HashSet<String> =
@@ -201,6 +564,7 @@ impl Store {
         Store {
             marks: read_json(&dir.join("bookmarks.json")),
             history: read_json(&dir.join("history.json")),
+            downloads: read_json(&dir.join("downloads.json")),
             shield: read_json(&dir.join("shield.json")),
             rules,
             dir,
@@ -212,6 +576,11 @@ impl Store {
         write_json(&self.dir.join("bookmarks.json"), &self.marks);
     }
 
+    fn save_downloads(&mut self) {
+        write_json(&self.dir.join("downloads.json"), &self.downloads);
+        self.downloads_dirty = false;
+    }
+
     fn save_shield(&mut self) {
         write_json(&self.dir.join("shield.json"), &self.shield);
         self.shield_dirty = false;
@@ -221,6 +590,9 @@ impl Store {
         if self.history_dirty {
             write_json(&self.dir.join("history.json"), &self.history);
             self.history_dirty = false;
+        }
+        if self.downloads_dirty {
+            self.save_downloads();
         }
         if self.shield_dirty {
             self.save_shield();
@@ -413,6 +785,89 @@ impl Store {
         self.save_shield();
     }
 
+    fn upsert_download(&mut self, mut record: DownloadRecord) -> u64 {
+        let now = record.updated_at;
+        let existing = if record.id > 0 {
+            self.downloads.items.iter().position(|item| item.id == record.id)
+        } else if !record.gid.is_empty() {
+            self.downloads.items.iter().position(|item| item.gid == record.gid)
+        } else {
+            None
+        };
+        let id = match existing {
+            Some(at) => {
+                let prev = &self.downloads.items[at];
+                record.id = prev.id;
+                if record.created_at == 0 {
+                    record.created_at = prev.created_at;
+                }
+                if record.filename.is_empty() {
+                    record.filename = prev.filename.clone();
+                }
+                if record.url.is_empty() {
+                    record.url = prev.url.clone();
+                }
+                if record.referer.is_empty() {
+                    record.referer = prev.referer.clone();
+                }
+                if record.user_agent.is_empty() {
+                    record.user_agent = prev.user_agent.clone();
+                }
+                if record.content_uri.is_empty() {
+                    record.content_uri = prev.content_uri.clone();
+                }
+                if record.path.is_empty() {
+                    record.path = prev.path.clone();
+                }
+                if record.mime.is_empty() {
+                    record.mime = prev.mime.clone();
+                }
+                if record.kind.is_empty() {
+                    record.kind = prev.kind.clone();
+                }
+                record.updated_at = now;
+                let id = record.id;
+                self.downloads.items[at] = record;
+                id
+            }
+            None => {
+                let id = self.downloads.next_id.max(1);
+                self.downloads.next_id = id + 1;
+                record.id = id;
+                if record.created_at == 0 {
+                    record.created_at = now;
+                }
+                record.updated_at = now;
+                self.downloads.items.push(record);
+                if self.downloads.items.len() > MAX_DOWNLOADS {
+                    let extra = self.downloads.items.len() - MAX_DOWNLOADS;
+                    self.downloads.items.drain(..extra);
+                }
+                id
+            }
+        };
+        self.save_downloads();
+        id
+    }
+
+    fn list_downloads(&self) -> Vec<&DownloadRecord> {
+        self.downloads.items.iter().rev().collect()
+    }
+
+    fn remove_download(&mut self, id: u64) -> Option<DownloadRecord> {
+        let pos = self.downloads.items.iter().position(|item| item.id == id)?;
+        let removed = self.downloads.items.remove(pos);
+        self.save_downloads();
+        Some(removed)
+    }
+
+    fn clear_finished_downloads(&mut self) {
+        self.downloads
+            .items
+            .retain(|item| matches!(item.status.as_str(), "queued" | "active" | "paused"));
+        self.save_downloads();
+    }
+
     fn stats(&self) -> String {
         serde_json::json!({
             "blocked_hits": self.blocked_hits,
@@ -420,6 +875,7 @@ impl Store {
             "requests_seen": self.requests_seen,
             "bookmarks": self.marks.bookmarks.len(),
             "history": self.history.visits.len(),
+            "downloads": self.downloads.items.len(),
             "rules": self.rules.len(),
             "enabled": self.shield.enabled,
             "allowed_sites": self.shield.allowed_sites,
@@ -661,6 +1117,75 @@ pub extern "system" fn Java_com_example_ember_Core_stats<'local>(
     new_string(&mut env, &out)
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_example_ember_Core_classifyMedia<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    url: JString<'local>,
+) -> jstring {
+    let url = text(&mut env, &url);
+    let out = classify_media(&url)
+        .map(|item| json(&item, ""))
+        .unwrap_or_default();
+    new_string(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_ember_Core_sanitizeFilename<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    name: JString<'local>,
+    fallback_ext: JString<'local>,
+) -> jstring {
+    let name = text(&mut env, &name);
+    let fallback_ext = text(&mut env, &fallback_ext);
+    let out = sanitize_filename(&name, &fallback_ext);
+    new_string(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_ember_Core_upsertDownload<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    record_json: JString<'local>,
+) -> jlong {
+    let raw = text(&mut env, &record_json);
+    let Ok(record) = serde_json::from_str::<DownloadRecord>(&raw) else {
+        return -1;
+    };
+    with_store(-1, |store| store.upsert_download(record) as jlong)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_ember_Core_listDownloads<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let out = with_store("[]".to_string(), |store| json(&store.list_downloads(), "[]"));
+    new_string(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_ember_Core_removeDownload<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    id: jlong,
+) {
+    if id > 0 {
+        with_store((), |store| {
+            let _ = store.remove_download(id as u64);
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_ember_Core_clearFinishedDownloads<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) {
+    with_store((), Store::clear_finished_downloads);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,5 +1285,79 @@ mod tests {
         assert_eq!((list[0].kind, list[0].url), ("bookmark", "https://github.com"));
         assert!(store.suggest("kopi news", 5).len() == 1);
         assert!(store.suggest("  ", 5).is_empty());
+    }
+
+    #[test]
+    fn classifies_media_urls() {
+        let mp4 = classify_media("https://cdn.example.com/v/Hello%20World.mp4?token=abc").unwrap();
+        assert_eq!((mp4.kind, mp4.ext, mp4.is_stream, mp4.is_segment), ("video", "mp4", false, false));
+        assert_eq!(mp4.filename, "Hello World.mp4");
+
+        let hls = classify_media("https://stream.example.com/live/master.m3u8?hd=1").unwrap();
+        assert_eq!((hls.kind, hls.ext, hls.is_stream), ("stream", "m3u8", true));
+
+        let audio = classify_media("https://cdn.example.com/track/song.m4a").unwrap();
+        assert_eq!((audio.kind, audio.ext), ("audio", "m4a"));
+
+        let query = classify_media("https://cdn.example.com/videoplayback?mime=video%2Fmp4&title=Demo").unwrap();
+        assert_eq!((query.kind, query.ext, query.filename.as_str()), ("video", "mp4", "Demo.mp4"));
+
+        let seg = classify_media("https://cdn.example.com/hls/seg_001.ts").unwrap();
+        assert!(seg.is_segment);
+
+        assert!(classify_media("https://example.com/index.html").is_none());
+        assert!(classify_media("https://example.com/ads/promo.mp4").is_none());
+        assert!(classify_media("blob:https://example.com/1234").is_none());
+    }
+
+    #[test]
+    fn sanitizes_filenames_safely() {
+        assert_eq!(sanitize_filename("../../evil:file?.mp4", "mp4"), "evil_file_.mp4");
+        assert_eq!(sanitize_filename("tanpa_ekstensi", "mp4"), "tanpa_ekstensi.mp4");
+        assert_eq!(sanitize_filename("...", "mp3"), "ember-media.mp3");
+    }
+
+    #[test]
+    fn persists_and_clears_downloads() {
+        let mut store = store("downloads");
+        let id1 = store.upsert_download(DownloadRecord {
+            gid: "abc123".to_string(),
+            engine: "aria2".to_string(),
+            url: "https://example.com/a.mp4".to_string(),
+            filename: "a.mp4".to_string(),
+            status: "active".to_string(),
+            created_at: 10,
+            updated_at: 10,
+            ..DownloadRecord::default()
+        });
+        let id2 = store.upsert_download(DownloadRecord {
+            gid: "def456".to_string(),
+            engine: "aria2".to_string(),
+            url: "https://example.com/b.mp3".to_string(),
+            filename: "b.mp3".to_string(),
+            status: "complete".to_string(),
+            created_at: 20,
+            updated_at: 20,
+            ..DownloadRecord::default()
+        });
+        assert_eq!(store.list_downloads().len(), 2);
+        // Update via gid preserves id and metadata.
+        let id1_again = store.upsert_download(DownloadRecord {
+            gid: "abc123".to_string(),
+            status: "paused".to_string(),
+            updated_at: 30,
+            ..DownloadRecord::default()
+        });
+        assert_eq!(id1_again, id1);
+        assert_eq!(store.list_downloads()[1].filename, "a.mp4");
+        assert_eq!(store.list_downloads()[1].status, "paused");
+
+        store.clear_finished_downloads();
+        let reopened = Store::open(store.dir.clone());
+        assert_eq!(reopened.list_downloads().len(), 1);
+        assert_eq!(reopened.list_downloads()[0].id, id1);
+        let mut reopened = reopened;
+        assert!(reopened.remove_download(id2).is_none());
+        assert!(reopened.remove_download(id1).is_some());
     }
 }

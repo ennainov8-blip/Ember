@@ -24,6 +24,12 @@ for i in "${!SUPPORTED_ABIS[@]}"; do
   (cd "$ROOT/core" && cargo build --release --target "$target")
   mkdir -p "$OUT/stage/lib/$abi"
   cp "$ROOT/core/target/$target/release/libember_core.so" "$OUT/stage/lib/$abi/"
+  if [ -f "$ROOT/android/jniLibs/$abi/libaria2c.so" ]; then
+    cp "$ROOT/android/jniLibs/$abi/libaria2c.so" "$OUT/stage/lib/$abi/"
+    echo "  + bundled libaria2c.so ($abi)"
+  else
+    echo "  - libaria2c.so ($abi) tidak ditemukan (akan memakai RPC eksternal / DownloadManager)"
+  fi
 done
 
 echo "[2/6] aapt2"
